@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tilt & Distance Camera Theremin</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      background: #111;
+      color: #eee;
+      text-align: center;
+      padding: 20px;
+      margin: 0;
+    }
+    .controls {
+      margin: 16px 0;
+    }
+    button#startBtn {
+      padding: 20px 44px;
+      font-size: 1.6rem;
+      font-weight: bold;
+      border-radius: 14px;
+      border: none;
+      cursor: pointer;
+      background: #3b82f6;
+      color: #fff;
+      box-shadow: 0 4px 14px rgba(59, 130, 246, 0.4);
+      transition: transform 0.1s, background 0.2s;
+    }
+    button#startBtn:hover:not(:disabled) {
+      background: #2563eb;
+      transform: scale(1.02);
+    }
+    button#startBtn:disabled {
+      background: #4b5563;
+      box-shadow: none;
+      cursor: default;
+    }
+    .hud {
+      margin: 14px 0;
+      font-size: 1.15rem;
+      font-weight: bold;
+      min-height: 1.5em;
+    }
+    .meters {
+      display: flex;
+      justify-content: center;
+      gap: 24px;
+      flex-wrap: wrap;
+      margin: 8px auto 16px;
+    }
+    .meter-box {
+      width: 240px;
+      max-width: 85vw;
+      text-align: left;
+      font-size: 0.9rem;
+      color: #cbd5e1;
+    }
+    .meter {
+      width: 100%;
+      height: 12px;
+      background: #27272a;
+      border-radius: 999px;
+      margin-top: 6px;
+      overflow: hidden;
+    }
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      background: #22c55e;
+      transition: width 0.06s linear, background 0.15s;
+    }
+    .meter-fill.vol {
+      background: #38bdf8;
+    }
+    .stage {
+      position: relative;
+      width: 640px;
+      max-width: 95vw;
+      aspect-ratio: 4 / 3;
+      margin: 0 auto;
+      background: #000;
+      border: 2px solid #333;
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+    video { z-index: 1; }
+    canvas { z-index: 2; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <h1>傾き＆距離・カメラ・テルミン</h1>
+  <div class="controls">
+    <button id="startBtn">カメラ＆音声を開始</button>
+  </div>
+  <div class="hud" id="status">待機中（笑顔＝発音 / 顔の傾き＝音程 / 距離＝音量）</div>
+
+  <div class="meters">
+    <div class="meter-box">
+      <div id="smileLabel">笑顔度: 0%</div>
+      <div class="meter"><div class="meter-fill" id="smileMeter"></div></div>
+    </div>
+    <div class="meter-box">
+      <div id="volLabel">音量（近さ）: 0%</div>
+      <div class="meter"><div class="meter-fill vol" id="volMeter"></div></div>
+    </div>
+  </div>
+
+  <div class="stage">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <script type="module">
+    import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+    const startBtn = document.getElementById("startBtn");
+    const statusEl = document.getElementById("status");
+    const smileLabel = document.getElementById("smileLabel");
+    const volLabel = document.getElementById("volLabel");
+    const smileMeter = document.getElementById("smileMeter");
+    const volMeter = document.getElementById("volMeter");
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+
+    let faceLandmarker;
+    let audioCtx, osc, gainNode;
+    let isRunning = false;
+    let smoothedScale = 0.25;
+    let smoothedTiltDeg = 0;
+    let isSmiling = false;
+
+    async function initAudio() {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume();
+      }
+      osc = audioCtx.createOscillator();
+      gainNode = audioCtx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = 440;
+      gainNode.gain.value = 0;
+
+      osc.connect(gainNode);
+      gainNode.connect(audioCtx.destination);
+      osc.start();
+    }
+
+    async function initVision() {
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+      faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numFaces: 1,
+        outputFaceBlendshapes: true
+      });
+    }
+
+    function dist(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    }
+
+    function getSmileScore(blendshapes) {
+      if (!blendshapes || blendshapes.length === 0) return 0;
+      const map = new Map(blendshapes[0].categories.map(c => [c.categoryName, c.score]));
+      const left = map.get("mouthSmileLeft") ?? 0;
+      const right = map.get("mouthSmileRight") ?? 0;
+      return (left + right) / 2;
+    }
+
+    function checkSmiling(smileScore) {
+      if (!isSmiling && smileScore >= 0.45) {
+        isSmiling = true;
+      } else if (isSmiling && smileScore < 0.30) {
+        isSmiling = false;
+      }
+      return isSmiling;
+    }
+
+    // 顔の傾き角（度）を算出：234（向かって右/画面左）〜 454（向かって左/画面右）
+    // 鏡映し表示でも画面上の角度差で一貫した傾き量になる
+    function getFaceTiltDeg(lm) {
+      const p1 = lm[234];
+      const p2 = lm[454];
+      let deg = (Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180) / Math.PI;
+      if (deg > 90) deg -= 180;
+      if (deg < -90) deg += 180;
+      return deg;
+    }
+
+    function setSound(active, freq, volume) {
+      if (!audioCtx) return;
+      const now = audioCtx.currentTime;
+      const targetGain = active ? volume : 0.0;
+      gainNode.gain.setTargetAtTime(targetGain, now, 0.03);
+      if (freq) {
+        osc.frequency.setTargetAtTime(freq, now, 0.03);
+      }
+    }
+
+    function loop() {
+      if (!isRunning) return;
+
+      if (video.readyState >= 2 && video.videoWidth > 0) {
+        if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+        }
+
+        const res = faceLandmarker.detectForVideo(video, performance.now());
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        if (res.faceLandmarks && res.faceLandmarks.length > 0) {
+          const lm = res.faceLandmarks[0];
+          const smileScore = getSmileScore(res.faceBlendshapes);
+          const smiling = checkSmiling(smileScore);
+
+          // 1. 顔までの距離（顔幅 234〜454）→ 音量（0.03 〜 0.45）
+          const rawScale = dist(lm[234], lm[454]);
+          smoothedScale = smoothedScale * 0.8 + rawScale * 0.2;
+          const distNorm = Math.min(Math.max((smoothedScale - 0.14) / (0.42 - 0.14), 0), 1);
+          const volume = 0.03 + distNorm * 0.42;
+
+          // 2. 顔の傾き（-35度 〜 +35度）→ 音程（220Hz 〜 880Hz）
+          const rawTilt = getFaceTiltDeg(lm);
+          smoothedTiltDeg = smoothedTiltDeg * 0.78 + rawTilt * 0.22;
+          const tiltNorm = Math.min(Math.max((smoothedTiltDeg + 35) / 70, 0), 1);
+          const freq = 220 * Math.pow(4, tiltNorm);
+
+          // メーター表示更新
+          const smilePct = Math.min(Math.max(smileScore * 100, 0), 100);
+          const volPct = Math.round(distNorm * 100);
+          smileLabel.textContent = `笑顔度: ${Math.round(smilePct)}%`;
+          volLabel.textContent = `音量（近さ）: ${volPct}%`;
+          smileMeter.style.width = `${smilePct}%`;
+          smileMeter.style.background = smiling ? "#22c55e" : "#64748b";
+          volMeter.style.width = `${volPct}%`;
+
+          setSound(smiling, freq, volume);
+          statusEl.textContent = smiling
+            ? `発音中 | 音程: ${Math.round(freq)} Hz（傾き ${smoothedTiltDeg.toFixed(1)}°） | 音量: ${volPct}%`
+            : `ミュート中 | 音程目安: ${Math.round(freq)} Hz | 音量目安: ${volPct}%`;
+
+          // 傾き基準線と両口角を描画
+          ctx.strokeStyle = smiling ? "#22c55e" : "#94a3b8";
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(lm[234].x * canvas.width, lm[234].y * canvas.height);
+          ctx.lineTo(lm[454].x * canvas.width, lm[454].y * canvas.height);
+          ctx.stroke();
+
+          ctx.fillStyle = smiling ? "#22c55e" : "#ef4444";
+          for (const idx of [61, 291]) {
+            const pt = lm[idx];
+            ctx.beginPath();
+            ctx.arc(pt.x * canvas.width, pt.y * canvas.height, 7, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else {
+          isSmiling = false;
+          smileMeter.style.width = "0%";
+          volMeter.style.width = "0%";
+          setSound(false, null, 0);
+          statusEl.textContent = "顔が検出されていません（ミュート中）";
+        }
+      }
+      requestAnimationFrame(loop);
+    }
+
+    startBtn.addEventListener("click", async () => {
+      if (isRunning) return;
+      startBtn.disabled = true;
+      statusEl.textContent = "カメラとAIモデルを起動中...";
+
+      try {
+        await initAudio();
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+
+        if (!faceLandmarker) await initVision();
+
+        isRunning = true;
+        startBtn.textContent = "起動中";
+        statusEl.textContent = "準備完了！笑顔で発音、傾きで音程、前後で音量が変わります";
+        loop();
+      } catch (err) {
+        console.error(err);
+        startBtn.disabled = false;
+        statusEl.textContent = `エラー: カメラを起動できませんでした (${err.message})`;
+      }
+    });
+  </script>
+</body>
+</html>
